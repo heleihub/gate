@@ -115,6 +115,9 @@ jobs:
         with:
           path: public
 
+      - name: Wait for artifact indexing
+        run: sleep 15
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
