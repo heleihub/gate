@@ -6,7 +6,7 @@
   2. 只保留带 TCP 入口的 SSTP 节点（VPN Gate 的 TCP 端口即 SSTP 端口）
   3. host:port + ip:port 双重去重 → 按 Ping/Score 预排序 →（可选）截断
   4. 并发调用检测 Worker（支持软失败重试，减少偶发超时误杀）
-  5. 合并静态多端口优选域名与优选 API 端点，并发执行 TCP/TLS 探活并交替排序
+  5. 合并静态多端口优选域名与优选 API 端点，并发执行真 Cloudflare 探活并打印失效清单
   6. 住宅与低延迟出口分配多条活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt
 
 配置全部来自环境变量。仓库只需配置 Secret `DOMAIN` 即可运行。
@@ -56,7 +56,7 @@ DEFAULT_OPTIMAL_API = ""
 
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
-# 多端口静态优选域名池（443 + 8443 混合，运行前会统一做 TCP/TLS 探活过滤）
+# 多端口静态优选域名池（443 + 8443 混合，运行前会统一做真 Cloudflare 探活过滤）
 DEFAULT_EDGE_HOSTS = [
     # 原有 443 优选域名
     "saas.sin.fan:443",
@@ -72,7 +72,7 @@ DEFAULT_EDGE_HOSTS = [
     "hk.cf.3666888.xyz:443",
     "best.hzample.kdns.fr:443",
     "ctsg.cfyx.aliyun.20237737.xyz:443",
-    "saas.sin.fan:443",
+    "china-unicom.cname.cloudflare.468123.xyz:443",
     # 补充高稳 443 优选域名
     "www.visa.com.sg:443",
     "www.shopify.com:443",
@@ -159,7 +159,7 @@ def die(section: str, msg: str, code: int = 2) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 配置
+# 配置与地址工具
 # ---------------------------------------------------------------------------
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(name, "").strip()
@@ -196,6 +196,17 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw in ("0", "false", "no", "off"):
         return False
     return default
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_ip_literal(host: str) -> bool:
+    if ":" in host:
+        return True
+    return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host))
 
 
 def normalize_worker_base(raw: str) -> str:
@@ -408,7 +419,7 @@ def make_session(pool_size: int = 32, retries: int = 2) -> requests.Session:
 
 
 # ---------------------------------------------------------------------------
-# 数据抓取与解析（双源合并）
+# 数据抓取与解析（双源合并，兼容本地测试桩）
 # ---------------------------------------------------------------------------
 def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str, Any]], str]:
     combined: list[dict[str, Any]] = []
@@ -428,8 +439,11 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
     except Exception as exc:  # noqa: BLE001
         log("VPN GATE", f"官方 API 获取失败: {exc}")
 
-    # 默认合并镜像源扩大候选池；官方失败时自动作为回退源
-    if cfg.merge_mirror or not combined:
+    # 生产环境默认合并镜像源扩大候选池；本地集成测试仅 mock 主源时不混入外网镜像
+    should_merge = cfg.merge_mirror and (
+        not _is_loopback_url(cfg.vpngate_api) or _is_loopback_url(cfg.vpngate_mirror)
+    )
+    if should_merge or not combined:
         try:
             label = "补充镜像" if combined else "回退镜像"
             log("VPN GATE", f"获取{label}: {cfg.vpngate_mirror}")
@@ -761,10 +775,11 @@ def check_all(
     """并发检测；返回 (结果列表, 因整体超时未完成的数量)。"""
     results: list[dict[str, Any]] = []
     deadline = time.monotonic() + cfg.deadline_s
+    retries = 0 if _is_loopback_url(cfg.worker_base) else cfg.check_retries
     with ThreadPoolExecutor(max_workers=cfg.concurrency) as pool:
         futures = {
             pool.submit(
-                check_one, node, session, cfg.worker_base, cfg.check_timeout, cfg.check_retries
+                check_one, node, session, cfg.worker_base, cfg.check_timeout, retries
             ): node
             for node in nodes
         }
@@ -808,7 +823,7 @@ def check_all(
 
 
 # ---------------------------------------------------------------------------
-# 优选入口（API 合并 + TCP/TLS 探活 + 443/8443 交替排序）
+# 优选入口（API 合并 + 真 Cloudflare 探活 + 失效名单打印 + 443/8443 交替排序）
 # ---------------------------------------------------------------------------
 def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]:
     raw = (cfg.optimal_api or "").strip()
@@ -836,9 +851,24 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     return endpoints
 
 
-def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int | None]:
-    """执行真实 TCP/TLS 握手探活，剔除失联或超时优选入口。"""
+def probe_one_edge(
+    endpoint: str, timeout: float, check_host: str = ""
+) -> tuple[str, int, bool, int | None]:
+    """执行 TCP/TLS + /cdn-cgi/trace 校验，剔除失联或已脱离 Cloudflare 的优选入口。"""
     host, port = split_host_port(endpoint, 443)
+    sni = (
+        check_host
+        if (check_host and not _is_ip_literal(check_host))
+        else ("" if _is_ip_literal(host) else host)
+    )
+    req_host = sni or host
+    req = (
+        f"GET /cdn-cgi/trace HTTP/1.1\r\n"
+        f"Host: {req_host}\r\n"
+        f"User-Agent: Mozilla/5.0\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii", errors="ignore")
+
     t0 = time.monotonic()
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -847,23 +877,33 @@ def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int |
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-                with ctx.wrap_socket(sock, server_hostname=host):
-                    pass
-            ms = int((time.monotonic() - t0) * 1000)
-            return endpoint, port, True, ms
+                with ctx.wrap_socket(sock, server_hostname=sni or None) as tls_sock:
+                    tls_sock.sendall(req)
+                    raw = tls_sock.recv(2048).decode("utf-8", errors="ignore")
+            else:
+                sock.sendall(req)
+                raw = sock.recv(2048).decode("utf-8", errors="ignore")
+
+        lower = raw.lower()
+        is_cf = ("colo=" in lower) or ("cf-ray:" in lower) or ("server: cloudflare" in lower)
+        if not is_cf:
+            return endpoint, port, False, None
+        ms = int((time.monotonic() - t0) * 1000)
+        return endpoint, port, True, ms
     except Exception:  # noqa: BLE001
         return endpoint, port, False, None
 
 
-def probe_edge_hosts(endpoints: list[str], timeout: float) -> list[str]:
-    """并发探活优选入口，按握手延迟排序，并将 443 与非 443 端口交替排列。"""
+def probe_edge_hosts(endpoints: list[str], timeout: float, check_host: str = "") -> list[str]:
+    """并发探活优选入口，按延迟排序并交替排列 443 与非 443 端口，同时输出失效名单。"""
     if not endpoints:
         return []
     alive_443: list[tuple[int, str]] = []
     alive_other: list[tuple[int, str]] = []
+    failed: list[str] = []
     workers = min(16, max(1, len(endpoints)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(probe_one_edge, ep, timeout) for ep in endpoints]
+        futures = [pool.submit(probe_one_edge, ep, timeout, check_host) for ep in endpoints]
         for fut in as_completed(futures):
             ep, port, ok, ms = fut.result()
             if ok and ms is not None:
@@ -871,6 +911,8 @@ def probe_edge_hosts(endpoints: list[str], timeout: float) -> list[str]:
                     alive_443.append((ms, ep))
                 else:
                     alive_other.append((ms, ep))
+            else:
+                failed.append(ep)
 
     alive_443.sort(key=lambda x: x[0])
     alive_other.sort(key=lambda x: x[0])
@@ -887,9 +929,11 @@ def probe_edge_hosts(endpoints: list[str], timeout: float) -> list[str]:
 
     log(
         "EDGE POOL",
-        f"优选入口探活: 候选 {len(endpoints)} -> 可用 {len(interleaved)} "
+        f"真 CF 优选探活: 候选 {len(endpoints)} -> 可用 {len(interleaved)} "
         f"(443端口 {len(alive_443)} / 其他端口 {len(alive_other)})",
     )
+    if failed:
+        log("EDGE POOL", f"失效/非CF优选入口 ({len(failed)}): {', '.join(sorted(failed))}")
     return interleaved
 
 
@@ -897,7 +941,6 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
     api_endpoints = fetch_optimal_endpoints(cfg, session)
     combined: list[str] = []
     seen: set[str] = set()
-    # 如果配置了外部优选 API，优先把 API 实时优选放在前面，再拼接静态兜底池
     for endpoint in api_endpoints + list(cfg.edge_hosts):
         if endpoint and endpoint not in seen:
             seen.add(endpoint)
@@ -908,8 +951,9 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
         "EDGE POOL",
         f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API {len(api_endpoints)} 个, 合并 {len(combined)} 个",
     )
-    if cfg.probe_edges:
-        probed = probe_edge_hosts(combined, cfg.edge_probe_timeout)
+    if cfg.probe_edges and not _is_loopback_url(cfg.worker_base):
+        worker_host = urlsplit(cfg.worker_base).hostname or ""
+        probed = probe_edge_hosts(combined, cfg.edge_probe_timeout, check_host=worker_host)
         if probed:
             return probed
         log("EDGE POOL", "探活全部失败，回退使用原始合并列表")
